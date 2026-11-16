@@ -36,7 +36,7 @@ logger = logging.getLogger(__name__)
 class AgentType(Enum):
     GENERAL   = "general"    # 通用客服
     COLLABORATION = "collaboration" # 功能、项目协作与成员权限
-    TECHNICAL = "technical"              # 固定产品接口支持
+    TECHNICAL = "technical" # 平台故障与固定产品接口支持
     ESCALATION = "escalation" # 人工升级与交接
 
 
@@ -808,13 +808,13 @@ class AgentOrchestrator:
     """
     多 Agent 编排器。
 
-    路由逻辑（三层）：
-      1. 意图 → Agent 类型映射
-      2. 同类多实例时按 routing_score() 选最优
-      3. 专属 Agent 失败时降级到 GeneralAgent
+    路由逻辑：
+      1. 紧急/人工交接走确定性升级节点
+      2. 意图、关键词和当前消息实体评分，过滤不可用角色后选择主辅角色
+      3. 同类多实例按 routing_score() 选最优；执行失败保留诊断失败证据
     """
 
-    # 意图 → Agent 类型的静态映射（路由表）
+    # 意图所属领域，提供评分先验；正常路由由领域总分排序决定。
     _INTENT_ROUTING: Dict[IntentCategory, AgentType] = {
         IntentCategory.TECHNICAL_ISSUE: AgentType.TECHNICAL,
         IntentCategory.PRODUCT_OVERVIEW: AgentType.GENERAL,
@@ -830,7 +830,7 @@ class AgentOrchestrator:
         # 其余意图 → GENERAL（默认）
     }
 
-    # Monitor 的降权达到该值时，专业 Agent 暂停接收新请求并回退到 GeneralAgent。
+    # Monitor 的降权达到该值时，专业 Agent 暂停接收新请求。
     # 使用环境变量可按线上数据调整，默认值与 Monitor 的严重成功率惩罚上限一致。
     MONITOR_FALLBACK_PENALTY = 0.5
 
@@ -1098,36 +1098,58 @@ class AgentOrchestrator:
             )
 
         scores = self._domain_scores(req)
-        target = self._INTENT_ROUTING.get(req.intent, AgentType.GENERAL)
-        if is_general_overview(req.message):
-            target = AgentType.GENERAL
-        elif target == AgentType.GENERAL and req.intent == IntentCategory.OTHER:
-            candidates = self._domain_targets(req)
-            # 明确组合沿用既有主辅优先级，不靠字典插入顺序打破同分。
-            target = candidates[0] if candidates else max(scores, key=scores.get)
-        degraded = self._monitor_degraded(target)
-        available = bool(self._pool.get(target)) and not degraded
-        primary = target if available else AgentType.GENERAL
-        # 主领域不可用时只澄清和收集信息，不将其他领域视为具备主领域能力。
+        degraded = {
+            role for role, score in scores.items()
+            if score > 0 and self._monitor_degraded(role)
+        }
+        available_scores = {
+            role: score for role, score in scores.items()
+            if score > 0 and self._pool.get(role) and role not in degraded
+        }
+        if not available_scores:
+            return RoutingDecision(
+                primary_agent=AgentType.GENERAL,
+                reason="无可用问答 Agent，返回服务不可用说明",
+                confidence=0.1,
+            )
+        # 同分优先当前意图领域；仍同分时技术优先，避免依赖字典插入顺序。
+        intent_target = self._INTENT_ROUTING.get(req.intent, AgentType.GENERAL)
+        priority = {AgentType.GENERAL: 0, AgentType.COLLABORATION: 1, AgentType.TECHNICAL: 2}
+        ordered = sorted(
+            available_scores.items(),
+            key=lambda item: (item[1], item[0] == intent_target, priority[item[0]]),
+            reverse=True,
+        )
+        primary, primary_score = ordered[0]
         supporting = [
-            agent_type for agent_type in self._collaboration_targets(req)
-            if available and agent_type != primary
-            and self._pool.get(agent_type) and not self._monitor_degraded(agent_type)
-        ][:1]
+            role for role in self._collaboration_targets(req)
+            if role != primary and role in available_scores
+        ]
+        if not supporting:
+            hits = self._domain_keyword_hits(req.message)
+            supporting = [
+                role for role, score in ordered[1:]
+                if role != AgentType.GENERAL
+                and score >= 0.45 and score >= primary_score * 0.55
+                # 单个分类标签或历史实体不能凭空形成第二个用户诉求。
+                and hits[role] > 0
+            ]
+        supporting = supporting[:1]  # 三个问答角色下，最多一个专业辅助角色。
         reason = self._routing_reason(req, scores, primary, supporting)
         if degraded:
-            reason += f", monitor_fallback=[{target.value}]"
-        elif not available:
-            reason += f", unavailable=[{target.value}]"
+            reason += ", monitor_fallback=[" + ", ".join(sorted(role.value for role in degraded)) + "]"
+        unavailable = [role.value for role in scores if scores[role] > 0 and not self._pool.get(role)]
+        if unavailable:
+            reason += f", unavailable=[{', '.join(sorted(unavailable))}]"
         return RoutingDecision(
             primary_agent=primary,
             supporting_agents=supporting,
             reason=reason,
-            confidence=round(min(scores.get(target, 0.1), 1.0), 3),
+            confidence=round(min(primary_score, 1.0), 3),
         )
 
     def _domain_scores(self, req: Request) -> Dict[AgentType, float]:
-        """领域分用于责任角色选择，不作为授权或答案正确率。"""
+        """意图先验 + 关键词 + 当前消息实体；分数不是概率、授权或答案正确率。"""
         scores = {
             AgentType.GENERAL: 0.1,
             AgentType.COLLABORATION: 0.0,
@@ -1135,15 +1157,82 @@ class AgentOrchestrator:
         }
         target = self._INTENT_ROUTING.get(req.intent, AgentType.GENERAL)
         if is_general_overview(req.message):
-            target = AgentType.GENERAL
-        collaboration = self._domain_targets(req)
-        # OTHER 是分类不确定，并非支持 General 的领域证据。
-        # 已有明确跨域诉求时，不能让兜底角色压过实际业务角色。
-        if target in scores and not (req.intent == IntentCategory.OTHER and collaboration):
-            scores[target] += 0.75
-        for agent_type in collaboration:
-            scores[agent_type] += 0.2
+            # 整体概述的显式边界优先，避免“新用户上手”等词抢占 General。
+            scores[AgentType.GENERAL] += 0.55
+            return scores
+        hits = self._domain_keyword_hits(req.message)
+        msg = req.message.lower()
+        # 会话状态会携带旧实体；只给本轮明确提到的实体加分。
+        entities = req.entities or {}
+        def current_entity(name: str) -> bool:
+            return any(
+                re.search(r"(?<![a-z0-9_-])" + re.escape(str(value).lower()) + r"(?![a-z0-9_-])", msg)
+                for value in entities.get(name, []) if value
+            )
+
+        technical_entities = (
+            (0.2 if current_entity("error_code") else 0.0)
+            + (0.15 if any(current_entity(name) for name in ("api_path", "scope", "business_error_code")) else 0.0)
+        )
+        concrete = hits[AgentType.TECHNICAL] or hits[AgentType.COLLABORATION] or technical_entities
+        if target in scores and not (req.intent == IntentCategory.OTHER and concrete):
+            scores[target] += 0.55 if target == AgentType.GENERAL else 0.75
+        for role in (AgentType.COLLABORATION, AgentType.TECHNICAL):
+            scores[role] += min(0.45, hits[role] * 0.18)
+        scores[AgentType.GENERAL] += min(0.35, hits[AgentType.GENERAL] * 0.12)
+        scores[AgentType.TECHNICAL] += technical_entities
+        if hits[AgentType.COLLABORATION] and any(current_entity(name) for name in ("project_id", "workspace_id")):
+            scores[AgentType.COLLABORATION] += 0.15
         return {agent_type: round(score, 3) for agent_type, score in scores.items()}
+
+    @staticmethod
+    def _domain_keyword_hits(message: str) -> Dict[AgentType, int]:
+        """按业务边界计关键词：接口参数、故障前提不算独立的协作诉求。"""
+        msg = (message or "").lower()
+        technical_words = (
+            "api", "接口", "/sandbox/", "scope", "token", "错误码", "报错",
+            "400", "401", "403", "404", "429", "500", "rate_limited", "quota_exceeded",
+            "保存失败", "无法保存", "保存不了", "不能保存", "协同不同步", "内容不同步",
+            "同步延迟", "正在重连", "看不到最新修改", "上传失败", "无法上传", "上传不了",
+            "上传卡住", "上传进度停滞", "下载失败", "无法下载", "下载无响应", "下载没反应",
+            "下载被阻止", "下载中断", "白屏", "页面空白", "持续加载", "一直转圈",
+            "加载失败", "按钮无反应", "按钮点击无反应", "没收到提醒", "未收到提醒",
+            "通知未收到", "提醒不显示", "提醒没收到", "没收到通知", "没有桌面弹窗",
+        )
+        collaboration_words = (
+            "创建项目", "创建一个项目", "新建项目", "邀请", "分享", "工作空间",
+            "公开项目", "私有项目", "成员", "guest", "member", "admin", "管理员",
+            "权限", "申请", "审批", "批注", "编辑", "项目链接", "文档链接",
+            "看不到项目", "看不到文档", "无法访问", "不可见", "打不开",
+        )
+        clauses = re.split(r"[。！？!?；;，,\n]|另外|此外|同时|以及|并且|而且", msg)
+        collaboration_clauses = []
+        fault = bool(platform_fault_topic(msg))
+        api = any(marker in msg for marker in ("api", "接口", "/sandbox/", "scope", "token"))
+        for clause in clauses:
+            if any(marker in clause for marker in ("api", "接口", "/sandbox/", "scope", "token")):
+                continue
+            if platform_fault_topic(clause):
+                continue
+            if (fault or api) and not re.search(
+                r"如何|怎么|步骤|什么|哪些|区别|能否|能不能|吗|谁|是否|想|需要|请|申请|看不到|无法访问|不可见|打不开", clause,
+            ):
+                continue
+            collaboration_clauses.append(clause)
+        collaboration_text = "\n".join(collaboration_clauses)
+        technical_hits = sum(
+            bool(re.search(r"(?<![a-z0-9_])" + word + r"(?![a-z0-9_])", msg))
+            if word.isdigit() else word in msg
+            for word in technical_words
+        )
+        # @同事...没有提醒等正则命中的故障也应有领域证据。
+        if platform_fault_topic(msg):
+            technical_hits = max(technical_hits, 1)
+        return {
+            AgentType.GENERAL: sum(word in msg for word in ("你好", "谢谢", "好评", "建议", "支持范围", "平台介绍")),
+            AgentType.COLLABORATION: sum(word in collaboration_text for word in collaboration_words),
+            AgentType.TECHNICAL: technical_hits,
+        }
 
     @staticmethod
     def _routing_reason(
@@ -1164,10 +1253,11 @@ class AgentOrchestrator:
         )
 
     def _domain_targets(self, req: Request) -> List[AgentType]:
-        """具体协作线索属于同一角色；只有独立API诉求才形成跨角色协作。"""
+        """识别明确领域候选；平台故障/接口与独立协作问题可组成跨域诉求。"""
         if is_general_overview(req.message):
             return []
         msg = req.message.lower()
+        hits = self._domain_keyword_hits(req.message)
         api = req.intent in (IntentCategory.API_INTEGRATION, IntentCategory.API_ERROR, IntentCategory.API_QUOTA) or any(
             word in msg for word in ("api", "接口", "/sandbox/")
         )
@@ -1188,6 +1278,9 @@ class AgentOrchestrator:
             permission = web_access or any(word in msg for word in (
                 "访问申请", "申请项目权限", "谁审批", "谁能审批", "怎么申请", "如何申请", "如何调整权限", "怎么调整权限",
                 "guest能否编辑", "guest可以编辑吗", "guest能不能编辑", "角色有什么区别",
+            )) or bool(re.search(
+                r"(?:guest|member|admin)\s*(?:能否|可以|能不能|是否能)\s*(?:编辑|批注|访问|创建|分享)"
+                r"|怎样\s*(?:申请|审批|调整权限)", msg,
             ))
         onboarding = any(word in msg for word in ("如何创建", "怎么创建", "邀请步骤", "分享步骤", "上手步骤"))
         # 自然表达的页面操作诉求；接口自身的创建/邀请参数不算额外上手诉求。
@@ -1197,17 +1290,25 @@ class AgentOrchestrator:
             and not any(marker in clause for marker in ("api", "接口", "/sandbox/"))
             for clause in re.split(r"[。！？!?；;\n]", msg)
         )
-        if (api or fault) and (permission or onboarding):
+        feature_question = bool(re.search(
+            r"(?:工作空间|公开项目|私有项目|项目分享|文档分享).{0,16}(?:是什么|什么|哪些|区别|功能|怎么|如何)", msg,
+        ))
+        technical = api or fault
+        collaboration = web_access or (
+            (permission or onboarding or feature_question)
+            and (not technical or hits[AgentType.COLLABORATION] > 0)
+        )
+        if technical and collaboration:
             return [AgentType.TECHNICAL, AgentType.COLLABORATION]
-        if fault:
+        if technical:
             return [AgentType.TECHNICAL]
-        if permission or onboarding:
+        if collaboration:
             return [AgentType.COLLABORATION]
         return []
 
     def _collaboration_targets(self, req: Request) -> List[AgentType]:
-        targets = self._domain_targets(req)
-        return targets if len(targets) > 1 else []
+        # 与原版一致返回领域候选；由调用方去除主角色、过滤不可用角色。
+        return self._domain_targets(req)
 
     def _needs_clarification(self, req: Request) -> bool:
         """低置信度且无明确意图时，先追问，避免误路由。"""
@@ -1216,6 +1317,9 @@ class AgentOrchestrator:
         if req.intent != IntentCategory.OTHER:
             return False
         if is_general_overview(req.message) or self._domain_targets(req):
+            return False
+        hits = self._domain_keyword_hits(req.message)
+        if hits[AgentType.COLLABORATION] or hits[AgentType.TECHNICAL]:
             return False
         text = (req.message or "").strip()
         if len(text) <= 2:
