@@ -15,6 +15,11 @@ services:
       retries: 5
     restart: unless-stopped
 
+  eval-redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--requirepass", "${REDIS_PASSWORD:?Load backend/.env}"]
+    restart: unless-stopped
+
   chromadb:
     image: chromadb/chroma:0.5.23
     environment:
@@ -44,6 +49,7 @@ services:
       CHROMA_PORT: "8000"
       CHROMA_PERSIST_DIRECTORY: /app/data/chroma
       EVAL_BASELINE_PATH: /app/data/eval/baseline.json
+      EVAL_REDIS_URL: redis://:${REDIS_PASSWORD:?Load backend/.env}@eval-redis:6379/0
       ORDO_SKILLS_DIR: /app/skills
       PROMETHEUS_PORT: "9091"
     ports:

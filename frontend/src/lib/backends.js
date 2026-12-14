@@ -61,12 +61,24 @@ export async function requestKnowledgeStats(type, settings) {
   return requestApi(type, settings, '/knowledge/stats')
 }
 
-export async function runEvaluation(type, settings, body = null, progressOptions = {}) {
-  const initial = await requestApi(type, settings, '/eval/run', {
+function postEvaluation(type, settings, path, body) {
+  return requestApi(type, settings, path, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: body ? JSON.stringify(body) : undefined
   })
+}
+
+export function planEvaluation(type, settings, body) {
+  return postEvaluation(type, settings, '/eval/plan', body)
+}
+
+export function submitReviews(type, settings, jobId, reviews) {
+  return postEvaluation(type, settings, `/eval/jobs/${encodeURIComponent(jobId)}/reviews`, { reviews })
+}
+
+export async function runEvaluation(type, settings, body = null, progressOptions = {}) {
+  const initial = await postEvaluation(type, settings, '/eval/run', body)
   if (!initial?.job_id) return initial
   return pollEvaluation(initial, id => requestApi(type, settings, `/eval/jobs/${encodeURIComponent(id)}`), progressOptions)
 }

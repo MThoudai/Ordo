@@ -79,6 +79,16 @@ class MemoryManager:
     SUMMARY_MAX_CHARS = 800
     PROFILE_DOC_PREFIX = "user_profile:"
 
+    @classmethod
+    def from_stores(cls, *, redis_client, episodic, profile, model_client, model):
+        """使用显式传入的独立存储，避免评测意外连接应用的默认集合。"""
+        memory = cls.__new__(cls)
+        memory._client, memory._model = model_client, model
+        memory._redis, memory._request_locks = redis_client, KeyedLocks()
+        memory._episodic, memory._profile = episodic, profile
+        memory._strict_reads = True
+        return memory
+
     def __init__(
         self,
         redis_url:    str = "redis://localhost:6379/0",
@@ -396,6 +406,8 @@ class MemoryManager:
                 docs.extend(self._extract_docs(fallback))
             return self._dedupe_texts(docs)[: self.HISTORY_TOP_K]
         except Exception as ex:
+            if getattr(self, "_strict_reads", False):
+                raise
             logger.warning(f"情景记忆检索失败: {ex}")
             return []
 
@@ -429,7 +441,8 @@ class MemoryManager:
             results = await asyncio.to_thread(self._profile.get, where={"user_id": user_id})
             return self._latest_profile_from_results(results)
         except Exception:
-            pass
+            if getattr(self, "_strict_reads", False):
+                raise
         return {}
 
     async def close(self) -> None:

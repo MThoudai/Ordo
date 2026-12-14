@@ -173,49 +173,26 @@
       </details>
     </section>
 
-    <section v-else class="page page-evaluation">
-      <div class="page-heading"><div class="heading-copy"><span class="kicker">问答质量</span><h1>单轮问答评测</h1><p>检查 SaaS 场景的意图识别与回答质量。</p></div><button @click="runEvaluation" :disabled="busy">{{ evalBusy ? '评测运行中…' : '运行单轮评测' }}</button></div>
-      <section class="workspace-card">
-        <h2>本次范围</h2><p class="small-copy">4 条意图样例与 4 条独立单轮问答，覆盖功能说明、项目上手、成员权限和 API 排错。运行将调用模型生成回答和评分，并更新后端评测基线。</p>
-        <ul class="evaluation-cases"><li v-for="item in SINGLE_TURN_CASES" :key="item.intent">{{ item.question }}</li></ul>
-        <p class="small-copy muted">本入口不运行多轮、跨领域组合或故障注入。模型评分仅供参考，不等于人工业务验收结论。</p>
-      </section>
-      <p v-if="evalError" class="inline-error" role="alert">{{ evalError }}</p>
-      <div v-if="evalData" class="evaluation-content">
-        <p class="small-copy">评测状态：{{ evalData.status || 'complete' }} · {{ evalData.regression_note || '仅同一套题集及评分配置可比较' }}</p>
-        <div class="evaluation-summary">
-          <div class="score-hero"><span>模型评测通过率</span><strong>{{ evalData.valid_total === 0 ? '无有效评分' : formatPercent(evalData.pass_rate) }}</strong><small>{{ evalData.passed }} / {{ evalData.valid_total ?? evalData.total }} 个有效条目；评分失败 {{ evalData.evaluation_errors || 0 }} 条</small></div>
-          <div><span>通过条目</span><strong>{{ evalData.passed }}</strong></div><div><span>总条目</span><strong>{{ evalData.total }}</strong></div><div><span>与后端基线相比的退化项</span><strong>{{ evalData.regressions?.length || 0 }}</strong></div>
-        </div>
-        <p class="small-copy muted">意图识别汇总为一个条目，其余为逐题回答评分。基线若来自不同测试范围，退化项不能直接用于比较优劣。</p>
-        <div class="evaluation-layout">
-          <section class="workspace-card"><div class="card-heading"><h2>平均评分（0～1）</h2></div><div class="score-list"><div v-for="(value, key) in evalData.avg_scores" :key="key"><span>{{ scoreLabel(key) }}</span><i><b :style="{ width: scorePercent(value) + '%' }"></b></i><strong>{{ formatScore(value) }}</strong></div></div></section>
-          <section class="workspace-card"><div class="card-heading"><h2>评测建议</h2></div><div v-if="evalData.recommendations?.length" class="recommendations"><p v-for="(item, index) in evalData.recommendations" :key="index">{{ item }}</p></div><p v-else class="side-empty">本次没有额外建议。</p></section>
-        </div>
-        <section class="workspace-card evaluation-results"><h2>逐项结果</h2>
-          <details v-for="item in evalData.results || []" :key="item.test_id" class="evaluation-result"><summary><strong>{{ evaluationTitle(item) }}</strong><span>{{ item.passed ? '达到评分阈值' : '未达到评分阈值' }}</span></summary><p>{{ item.detail }}</p><pre>{{ formatJson({ scores: item.scores, detail: item.metadata }) }}</pre></details>
-        </section>
-      </div>
-      <div v-else class="evaluation-empty"><div class="empty-symbol">◎</div><h2>{{ evalBusy ? '正在评测' : '还没有评测结果' }}</h2><p>{{ evalBusy ? '模型正在生成并评估回答，请稍候。' : '确认上方范围后，可手动运行一次评测。' }}</p><p v-if="evalBusy && evalProgress">{{ evalProgress.status }} · {{ evalProgress.completed || 0 }} / {{ evalProgress.total || '—' }}</p></div>
-    </section>
+    <EvaluationCenter v-show="activeView === 'evaluation'" :active="activeView === 'evaluation'"
+      :settings="settings" :busy="busy" @busy="evalBusy = $event" @notify="showToast" />
   </main>
 </template>
 
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import EvaluationCenter from './EvaluationCenter.vue'
 import MarkdownIt from 'markdown-it'
 import {
   addKnowledge, backendMeta, createInitialSettings, createUserId, createRequestId, reloadSkills, requestChat, requestHealth,
   requestKnowledgeStats, requestMonitor, requestSearch, requestToolTrace, requestSkills,
-  runEvaluation as requestEvaluation, saveSettings, uploadKnowledge
+  saveSettings, uploadKnowledge
 } from './lib/backends'
 import { createRequestState } from './lib/requestState'
-import { STARTER_PROMPTS, SINGLE_TURN_CASES, SUPPORT_ROLES, agentLabel, intentLabel, toolStatus, evidenceItems, sourceItems, scorePercent, buildEvaluationPayload } from './lib/presentation'
+import { STARTER_PROMPTS, SUPPORT_ROLES, agentLabel, intentLabel, toolStatus, evidenceItems, sourceItems } from './lib/presentation'
 
 const settings = reactive(createInitialSettings())
 const requestState = createRequestState(settings)
 const pendingRetry = ref(null)
-const evalProgress = ref(null)
 const activeView = ref('chat')
 const messages = ref([])
 const draft = ref('')
@@ -243,8 +220,6 @@ const skillsData = ref({ skills: [], errors: [] })
 const lastResponse = ref(null)
 const lastTrace = ref(null)
 const traceLoading = ref(false)
-const evalData = ref(null)
-const evalError = ref('')
 const toast = ref('')
 let toastTimer
 let messageSequence = 0
@@ -262,20 +237,13 @@ const retrievalLabel = computed(() => {
 })
 onMounted(refreshConsole)
 onBeforeUnmount(() => { sessionVersion += 1; requestState.invalidate(); clearTimeout(toastTimer) })
-watch(() => settings.apiToken, () => { requestState.invalidate(); sessionVersion += 1; messages.value = []; settings.conversationId = ''; pendingRetry.value = null; lastTrace.value = null; lastResponse.value = null; evalData.value = null })
+watch(() => settings.apiToken, () => { requestState.invalidate(); sessionVersion += 1; messages.value = []; settings.conversationId = ''; pendingRetry.value = null; lastTrace.value = null; lastResponse.value = null })
 function persist() { saveSettings(settings) }
 function snapshotSettings() { return { ...settings, endpoints: { ...settings.endpoints } } }
 function renderMarkdown(text) { return markdown.render(String(text || '')) }
 function sourceName(source) { return source?.split('/').pop() || '资料来源未标注' }
 function formatScore(value) { return value != null && Number.isFinite(Number(value)) ? Number(value).toFixed(2) : '—' }
-function formatPercent(value) { return scorePercent(value).toFixed(1) + '%' }
 function formatJson(value) { return JSON.stringify(value ?? {}, null, 2) }
-function scoreLabel(key) { return ({ accuracy: '准确性 / 意图准确率', macro_f1: 'Macro-F1', relevance: '相关性', completeness: '完整性', helpfulness: '有用性', overall: '综合评分' })[key] || key }
-function evaluationTitle(item) {
-  if (item.test_id === 'intent_recognition') return '意图识别汇总'
-  const match = /^dialog_(\d+)$/.exec(item.test_id || '')
-  return match ? SINGLE_TURN_CASES[Number(match[1])]?.question || item.test_id : item.test_id
-}
 async function scrollMessages() { await nextTick(); messageList.value?.scrollTo({ top: messageList.value.scrollHeight, behavior: 'smooth' }) }
 async function refreshConsole() { await Promise.allSettled([checkHealth(), loadStats(), loadMonitor(), loadSkills()]) }
 async function checkHealth() {
@@ -397,21 +365,6 @@ async function handleUpload(event) {
   try { await uploadKnowledge(settings.backend, settings, file); await loadStats(); showToast(file.name + ' 已导入') }
   catch { showToast('文件导入失败，请检查格式与连接') }
   finally { maintenanceBusy.value = false }
-}
-async function runEvaluation() {
-  if (busy.value) return
-  evalBusy.value = true
-  evalError.value = ''
-  evalData.value = null
-  const current = requestState.begin('evaluation')
-  try {
-    const result = await requestEvaluation(current.backend, current.settings, buildEvaluationPayload(), {
-      isCurrent: current.isCurrent, onProgress: job => { if (current.isCurrent()) evalProgress.value = job }
-    })
-    if (current.isCurrent() && result) { evalData.value = result; showToast('单轮评测完成') }
-  }
-  catch { if (current.isCurrent()) evalError.value = '评测未完成，请检查连接或模型服务。' }
-  finally { if (current.isCurrent()) evalBusy.value = false }
 }
 function createMessageId() { return 'message-' + Date.now() + '-' + (++messageSequence) }
 function showToast(message) { toast.value = message; clearTimeout(toastTimer); toastTimer = setTimeout(() => { toast.value = '' }, 3000) }

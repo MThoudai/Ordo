@@ -8,6 +8,7 @@ import re
 import time
 import uuid
 from collections import deque
+from contextlib import nullcontext
 from datetime import datetime
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -194,6 +195,15 @@ class Request:
     tool_attempts: List[Dict[str, Any]] = field(default_factory=list)
     unsafe_tool_calls: set = field(default_factory=set)
     before_unsafe_tool: Optional[Any] = None
+    # 仅综合评测启用；不将候选、其他角色的回答或评分资料放入模型输入。
+    evaluation_roles: Optional[List[Dict[str, Any]]] = None
+
+    def record_role(self, response: AgentResponse) -> None:
+        if self.evaluation_roles is not None:
+            self.evaluation_roles.append({
+                "agent_type": response.agent_type.value, "answer": response.content,
+                "success": response.success, "tools": response.tool_traces, "model_calls": response.model_calls,
+            })
 
 
 
@@ -339,6 +349,7 @@ class BaseAgent:
         tool_traces: List[Dict[str, Any]] = []
         model_calls: List[Dict[str, Any]] = []
         tool_cache: Dict[str, Any] = {}
+        retrieval_cache = {}
         seen_chunks = set()
         force_final = False
         try:
@@ -400,6 +411,7 @@ class BaseAgent:
                     result_success: Optional[bool] = None
                     error_text = ""
                     reused = False
+                    retrieval = None
                     if spec is None:
                         call_success = False
                         result: Any = {"success": False, "error": f"工具不在 {self.agent_type.value} Agent 白名单中"}
@@ -410,6 +422,7 @@ class BaseAgent:
                             cache_key = name + ":" + json.dumps(args, sort_keys=True, ensure_ascii=False)
                             if cache_key in tool_cache:
                                 result = tool_cache[cache_key]
+                                retrieval = retrieval_cache.get(cache_key)
                                 reused = True
                                 force_final = True
                             else:
@@ -421,9 +434,16 @@ class BaseAgent:
                                 req.tool_attempts.append({"tool_name": name, "retry_safe": spec.retry_safe})
                                 if not spec.retry_safe and req.before_unsafe_tool is not None:
                                     await req.before_unsafe_tool(name)
-                                result = spec.handler(req, args)
-                                if inspect.isawaitable(result):
-                                    result = await result
+                                capture = nullcontext()
+                                if req.evaluation_roles is not None and name == "search_knowledge_base":
+                                    from tooling.tool_manager import capture_retrieval
+                                    capture = capture_retrieval()
+                                with capture as searches:
+                                    result = spec.handler(req, args)
+                                    if inspect.isawaitable(result):
+                                        result = await result
+                                if searches:
+                                    retrieval = retrieval_cache[cache_key] = searches[-1]
                                 if not isinstance(result, dict) or result.get("success", True):
                                     tool_cache[cache_key] = result
                             tools_used.append(name)
@@ -454,6 +474,7 @@ class BaseAgent:
                             "agent_type": self.agent_type.value,
                             "tool_name": name,
                             "tool_use_id": tool_use_id,
+                            **({"retrieval": retrieval} if retrieval is not None else {}),
                             "input": dict(args),
                             "success": call_success,
                             "result_success": result_success,
@@ -910,7 +931,7 @@ class AgentOrchestrator:
             "primary_agent": result.primary_agent.value if result.primary_agent else None,
             "supporting_agents": [agent.value for agent in result.supporting_agents],
             "tools_used": list(result.tools_used),
-            "tool_calls": list(result.tool_traces),
+            "tool_calls": [{k: v for k, v in call.items() if k != "retrieval"} for call in result.tool_traces],
             "model_calls": list(result.model_calls),
             "escalated": result.escalated,
             "latency_ms": round(result.latency_ms, 1),
@@ -976,6 +997,7 @@ class AgentOrchestrator:
 
         # 2. 执行主 Agent（含降级）
         response = await self._execute(req, decision.primary_agent)
+        req.record_role(response)
 
         # 4. 升级检查
         escalated = False
@@ -1019,6 +1041,8 @@ class AgentOrchestrator:
         responses = await asyncio.gather(*tasks, return_exceptions=True)
 
         valid_responses = [r for r in responses if isinstance(r, AgentResponse)]
+        for response in valid_responses:
+            req.record_role(response)
         composed = await self._composer.compose_result(req, valid_responses)
         combined = composed.content
         escalated = any(isinstance(r, AgentResponse) and r.escalate for r in responses)

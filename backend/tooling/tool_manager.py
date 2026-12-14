@@ -8,6 +8,8 @@ import logging
 import os
 import re
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -18,6 +20,20 @@ from core.llm_utils import extract_text_content, parse_json_response, response_m
 from tooling.retrieval import fuse_rankings
 
 logger = logging.getLogger(__name__)
+
+_retrieval_records = ContextVar("retrieval_records", default=None)
+RERANK_PREVIEW_LIMITS = {"title": 120, "source": 180, "content": 900}
+
+
+@contextmanager
+def capture_retrieval():
+    """记录当前异步调用的检索过程，不把候选注入工具返回给角色的消息。"""
+    records = []
+    token = _retrieval_records.set(records)
+    try:
+        yield records
+    finally:
+        _retrieval_records.reset(token)
 
 
 # ── 数据结构 ──────────────────────────────────────────────────────────────────
@@ -327,6 +343,39 @@ class MCPToolManager:
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
         # 3. 同一片段不同召回分数仍是同一证据。
+        merged = self.merge_search_results(results, top_k)
+        if not merged:
+            # 普通调用仍按原约定返回无结果；评测需区分正常零召回和工具故障。
+            empty_result = bool(results) and all(
+                isinstance(r, ToolResult) and r.success and r.data == [] for r in results)
+            result = ToolResult(success=False, data=[], tool_name=tool_name, error="所有子查询均无有效结果",
+                                diagnostics={"rewrite": rewrite_info, "rerank": {"status": "skipped"},
+                                             "empty_result": empty_result})
+        else:
+            # 4. 重排：用 LLM 对合并结果按相关性打分，取 Top-K
+            reranked, rank_info = await self._rerank_with_diagnostics(query, merged, top_k)
+            result = ToolResult(success=True, data=reranked, tool_name=tool_name,
+                                reranked=rank_info["status"] == "applied",
+                                diagnostics={"rewrite": rewrite_info, "rerank": rank_info})
+        records = _retrieval_records.get()
+        if records is not None:
+            order = result.diagnostics["rerank"].pop("_candidate_indices", list(range(len(merged))))
+            details = copy.deepcopy(result.diagnostics)
+            for stage in ("rewrite", "rerank"):
+                details[stage].pop("error", None)
+                failure = result.diagnostics[stage].pop("_error_type", None)
+                if failure:
+                    details[stage]["error_type"] = details[stage].pop("_error_type")
+            if details["rerank"]["status"] != "skipped":
+                details["rerank"]["preview_limits"] = dict(RERANK_PREVIEW_LIMITS)
+            records.append(dict(tool_name=tool_name, query=query, top_k=top_k, queries=sub_queries,
+                                candidates=merged, rerank_order=order, chunks=result.data,
+                                diagnostics=details, success=result.success))
+        return result
+
+    @staticmethod
+    def merge_search_results(results, top_k):
+        """合并同一轮的原问题和改写问题召回结果，供检索与对照实验共用。"""
         seen, merged, rankings = set(), [], []
         for r in results:
             if isinstance(r, ToolResult) and r.success and isinstance(r.data, list):
@@ -348,15 +397,7 @@ class MCPToolManager:
         if rankings and all(isinstance(item, dict) and item.get("chunk_id") for item in merged):
             merged = fuse_rankings(rankings, max(24, top_k))
 
-        if not merged:
-            return ToolResult(success=False, data=[], tool_name=tool_name, error="所有子查询均无有效结果",
-                              diagnostics={"rewrite": rewrite_info, "rerank": {"status": "skipped"}})
-
-        # 4. 重排：用 LLM 对合并结果按相关性打分，取 Top-K
-        reranked, rank_info = await self._rerank_with_diagnostics(query, merged, top_k)
-        return ToolResult(success=True, data=reranked, tool_name=tool_name,
-                          reranked=rank_info["status"] == "applied",
-                          diagnostics={"rewrite": rewrite_info, "rerank": rank_info})
+        return merged
 
     # ── 结果重排（解决召回不好）──────────────────────────────────────────────
 
@@ -493,6 +534,8 @@ class MCPToolManager:
         except Exception as ex:
             logger.warning(f"查询改写失败，使用原始查询: {ex}")
             info["error"] = str(ex)
+            if _retrieval_records.get() is not None:
+                info["_error_type"] = type(ex).__name__
             return [query], info
 
     @staticmethod
@@ -515,10 +558,8 @@ class MCPToolManager:
 
         # 正文单独取预算，避免哈希、分数等元数据挤掉真正的证据。
         previews = [
-            {"title": str(item.get("title", ""))[:120],
-             "source": str(item.get("source", ""))[:180],
-             "content": str(item.get("content", ""))[:900]}
-            if isinstance(item, dict) else str(item)[:900] for item in items
+            {key: str(item.get(key, ""))[:limit] for key, limit in RERANK_PREVIEW_LIMITS.items()}
+            if isinstance(item, dict) else str(item)[:RERANK_PREVIEW_LIMITS["content"]] for item in items
         ]
         items_text = "\n".join(f"{i}. {json.dumps(item, ensure_ascii=False)}"
                                for i, item in enumerate(previews))
@@ -547,9 +588,13 @@ class MCPToolManager:
             info["returned_unique_indices"] = len(unique)
             seen = set(unique)
             order = unique + [i for i in range(len(items)) if i not in seen]
+            if _retrieval_records.get() is not None:
+                info["_candidate_indices"] = order
             info["status"] = "applied"
             return [items[i] for i in order[:top_k]], info
         except Exception as ex:
             logger.warning(f"重排失败，返回原始顺序: {ex}")
             info["error"] = str(ex)
+            if _retrieval_records.get() is not None:
+                info["_error_type"] = type(ex).__name__
             return items[:top_k], info

@@ -45,6 +45,9 @@ _skill_manager = None
 _profile_updater = None
 _mcp_client = None
 from evaluation.jobs import EvaluationJobs
+from evaluation.baselines import runtime_versions
+from evaluation.special import Review, SpecialInput, apply_reviews, plan_special, run_special
+from evaluation.memory_checks import MemoryInput, evaluation_redis, plan_memory, run_memory
 _eval_jobs = EvaluationJobs()
 
 def _anthropic_cfg() -> Dict[str, Any]:
@@ -525,6 +528,7 @@ class BatchDocInput(BaseModel):
 
 class EvalIntentInput(BaseModel):
     """意图识别评测用例。"""
+    case_id: Optional[str] = Field(default=None, max_length=128, pattern=r"\S")
     message: str
     expected_intent: str
     context: Optional[Dict[str, Any]] = None
@@ -532,6 +536,7 @@ class EvalIntentInput(BaseModel):
 
 class EvalDialogInput(BaseModel):
     """对话质量评测用例。question 单轮，turns 多轮。"""
+    case_id: Optional[str] = Field(default=None, max_length=128, pattern=r"\S")
     question: Optional[str] = None
     reference_answer: Optional[str] = Field(default=None, max_length=12000)
     evidence: Optional[str] = Field(default=None, max_length=20000)
@@ -539,15 +544,24 @@ class EvalDialogInput(BaseModel):
     user_id: Optional[str] = None
     conv_id: Optional[str] = None
     expected_agent: Optional[Literal["general", "collaboration", "technical", "escalation"]] = None
+    expected_helpers: Optional[List[Literal["general", "collaboration", "technical"]]] = None
+    evidence_groups: Optional[List[List[str]]] = None
     expected_intent: Optional[str] = None
     required_tools: List[str] = Field(default_factory=list, max_length=20)
     expected_entities: Dict[str, List[str]] = Field(default_factory=dict)
 
 
 class EvalRunInput(BaseModel):
-    """评测请求。为空时使用内置默认用例。"""
+    """原综合评测可独立运行，或与 live 专项共用一次任务。"""
+    dataset_version: Optional[str] = Field(default=None, max_length=256, pattern=r"\S")
     intent_cases: Optional[List[EvalIntentInput]] = Field(default=None, max_length=200)
     dialog_cases: Optional[List[EvalDialogInput]] = Field(default=None, max_length=100)
+    special: Optional[SpecialInput] = None
+    memory: Optional[MemoryInput] = None
+
+
+class EvalReviewsInput(BaseModel):
+    reviews: List[Review] = Field(min_length=1, max_length=500)
 
 
 @app.post("/knowledge/add", tags=["知识库"])
@@ -649,12 +663,69 @@ async def knowledge_stats():
     return {"collection": kb.COLLECTION_NAME, "total_chunks": await kb.doc_count_async()}
 
 
+@app.post("/eval/plan")
+def plan_eval(body: EvalRunInput):
+    """校验题集、估算专项调用。原综合评测中的工具轮次与重试次数由实际对话决定。"""
+    from evaluation.evaluator import EndToEndEvaluator
+
+    if body.memory:
+        if body.intent_cases or body.dialog_cases or body.special:
+            raise HTTPException(422, "记忆验证使用独立的测试环境，请单独提交")
+        return {"memory": plan_memory(body.memory)}
+    if not (body.intent_cases or body.dialog_cases or body.special):
+        raise HTTPException(422, "请明确提供意图、对话或专项评测样例")
+    plan = {}
+    if body.intent_cases or body.dialog_cases:
+        if body.special and body.special.mode == "replay":
+            raise HTTPException(422, "历史重放不调用模型，请单独提交需要模型的综合评测")
+        if body.special and "experiment" in body.special.scopes:
+            raise HTTPException(422, "检索对照实验请单独提交，避免附加其他模型调用")
+        # 同一题号可以跨环节复用。明确提供题号时，避免把不同问题关联到一起。
+        indexed = {case.case_id: case.message for case in body.special.cases} if body.special else {}
+        for group in (body.intent_cases, body.dialog_cases):
+            seen = set()
+            for index, case in enumerate(group or []):
+                if isinstance(case, EvalIntentInput):
+                    message = case.message
+                    if not case.expected_intent.strip():
+                        raise HTTPException(422, f"{case.case_id or index} 缺少 expected_intent")
+                else:
+                    turns = EndToEndEvaluator._dialog_turns(case.model_dump())
+                    message = turns[-1] if turns else None
+                    if any(not group or any(not span.strip() for span in group)
+                           for group in case.evidence_groups or []):
+                        raise HTTPException(422, f"{case.case_id or index} evidence_groups 含空原文")
+                if not message or not message.strip():
+                    raise HTTPException(422, f"{case.case_id or index} 缺少有效问题")
+                if case.case_id:
+                    if case.case_id in seen or indexed.setdefault(case.case_id, message) != message:
+                        raise HTTPException(422, f"{case.case_id} 题号重复或跨环节问题不一致")
+                    seen.add(case.case_id)
+        plan["orchestrator"] = {
+            "intent_cases": len(body.intent_cases or []),
+            "dialog_cases": len(body.dialog_cases or []),
+            "calls_models": True,
+            "note": "综合评测会调用模型，调用次数随对话和工具使用变化，专项预算只约束专项",
+        }
+    if body.special:
+        plan["special"] = plan_special(body.special)
+    return plan
+
+
 @app.post("/eval/run", status_code=202)
 async def run_eval(body: Optional[EvalRunInput] = None):
+    if body is None:
+        raise HTTPException(422, "请明确提供评测样例")
+    plan = plan_eval(body)
+    if body.memory:
+        if not plan["memory"]["within_budget"]:
+            raise HTTPException(422, "记忆验证需要 4 次模型调用，请设置 max_model_calls")
+        if not plan["memory"]["configured"]:
+            raise HTTPException(503, "记忆验证需要独立 Redis，请设置 EVAL_REDIS_URL")
     if _evaluator is None:
         raise HTTPException(503, "服务未就绪")
-    if body is None or not (body.intent_cases or body.dialog_cases):
-        raise HTTPException(422, "请明确提供意图或对话评测样例")
+    if body.special and plan["special"]["estimated_model_calls"] and not body.special.max_model_calls:
+        raise HTTPException(422, "本次专项会调用模型，请显式设置正数 max_model_calls 预算")
     snapshot = body.model_copy(deep=True)
     try:
         return _eval_jobs.submit(lambda progress: _execute_eval(snapshot, progress))
@@ -670,38 +741,78 @@ async def get_eval_job(job_id: str):
     return job
 
 
-async def _execute_eval(body: Optional[EvalRunInput] = None, progress=None):
+@app.post("/eval/jobs/{job_id}/reviews")
+async def review_eval_job(job_id: str, body: EvalReviewsInput):
+    """按题号、答案原文指纹补录判定。只更新原任务的专项结果。"""
+    def update(result):
+        special = result.get("special")
+        if not special or "answer" not in special["metrics"]:
+            raise ValueError("该任务没有可复核的回答专项")
+        apply_reviews(special, body.reviews)
+        _evaluator.special_baselines.compare(special)
+        if result["scope"] == "special":
+            result["status"] = special["status"]
+
+    try:
+        return _eval_jobs.update_result(job_id, update)
+    except KeyError as ex:
+        raise HTTPException(404, "评测任务不存在或已过期") from ex
+    except RuntimeError as ex:
+        raise HTTPException(409, str(ex)) from ex
+    except ValueError as ex:
+        raise HTTPException(422, str(ex)) from ex
+
+
+async def _execute_eval(body: EvalRunInput, progress=None):
     """运行请求中明确提供的评测样例，返回评测报告。"""
     if _evaluator is None:
         raise HTTPException(503, "服务未就绪")
+    if body.memory:
+        memory = await run_memory(orchestrator=_eval_orchestrator, recognizer=_evaluator.recognizer,
+                                  client=_evaluator.recognizer.client, model=_evaluator.model,
+                                  redis_url=evaluation_redis(), progress=progress)
+        memory.update(versions=runtime_versions(_evaluator.model), max_model_calls=body.memory.max_model_calls)
+        return dict(scope="memory", status=memory["status"], memory=memory)
+    legacy_steps = int(bool(body.intent_cases)) + len(body.dialog_cases or [])
+    special_steps = len(body.special.cases) if body.special else 0
+
+    def phase(offset):
+        if progress:
+            return lambda done, total: progress(offset + done, legacy_steps + special_steps)
+
+    result = {}
+    if legacy_steps:
+        result = await _execute_dialog_eval(body, phase(0))
+    if body.special:
+        spec = body.special
+        versions = (spec.source_versions or {}) if spec.mode == "replay" else runtime_versions(_evaluator.model)
+        if spec.mode == "live" and {"intent", "route_linked"}.intersection(spec.scopes):
+            versions.update(intent_model=_evaluator.model, intent_embedding="local-ngram-256")
+        special = await run_special(
+            spec, orchestrator=_eval_orchestrator, tool_manager=_eval_tool_manager,
+            recognizer=_evaluator.recognizer, progress=phase(legacy_steps),
+        )
+        special["versions"] = versions
+        _evaluator.special_baselines.compare(special, spec)
+        if not legacy_steps:
+            result.update(scope="special", status=special["status"])
+        result["special"] = special
+    return result
+
+
+async def _execute_dialog_eval(body, progress):
     from evaluation.evaluator import IntentTestCase
 
-    if body and body.intent_cases is not None:
-        intent_cases = [
-            IntentTestCase(
-                message=c.message,
-                expected_intent=c.expected_intent,
-                context=c.context,
-            )
-            for c in body.intent_cases
-        ]
-    else:
-        intent_cases = []
-
-    if body and body.dialog_cases is not None:
-        dialog_cases = [
-            c.model_dump(exclude_none=True)
-            for c in body.dialog_cases
-        ]
-    else:
-        dialog_cases = []
-
     report = await _evaluator.run(
-        intent_cases=intent_cases,
-        dialog_cases=dialog_cases,
+        intent_cases=[IntentTestCase(**c.model_dump()) for c in body.intent_cases or []],
+        dialog_cases=[c.model_dump(exclude_none=True) for c in body.dialog_cases or []],
         progress=progress,
+        dataset_version=body.dataset_version,
+        versions=runtime_versions(_evaluator.model),
     )
     return {
+        "versions":        report.versions,
+        "dataset_version": body.dataset_version,
         "pass_rate":       report.pass_rate,
         "scope":           "orchestrator",
         "status":          report.status,

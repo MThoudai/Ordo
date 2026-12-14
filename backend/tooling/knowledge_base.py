@@ -11,6 +11,7 @@ import logging
 import re
 import os
 import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -182,11 +183,19 @@ class KnowledgeBase:
 
     def search(self, query: str, top_k: int = 5) -> List[Dict[str, Any]]:
         """仅检索 SaaS 集合，向量与 BM25 通过 RRF 融合；score 不是正确概率。"""
+        return self._search_variants(query, top_k)["hybrid"]
+
+    async def search_variants_async(self, query, top_k=10):
+        """一次取同批候选的三种排序，计时只包含各自新增的工作。"""
+        return await asyncio.to_thread(self._search_variants, query, top_k)
+
+    def _search_variants(self, query, top_k):
         count = self._collection.count()
         if not query.strip() or count == 0:
-            return []
+            return dict(vector=[], bm25=[], hybrid=[], timings_ms=dict(vector=0, bm25=0, hybrid=0))
         top_k = max(1, min(int(top_k), 20, count))
         candidate_k = min(max(top_k * 2, 10), count)
+        start = time.perf_counter()
         results = self._collection.query(query_texts=[query], n_results=candidate_k)
         items = []
         for chunk_id, content, meta, distance in zip(
@@ -195,6 +204,7 @@ class KnowledgeBase:
             item = self._search_item(chunk_id, content, meta)
             item["vector_score"] = round(1.0 - distance, 4)
             items.append(item)
+        vector_end = time.perf_counter()
         with self._WRITE_LOCK:
             index = getattr(self, "_lexical_index", None)
             if index is None or len(index.records) != count:
@@ -204,7 +214,14 @@ class KnowledgeBase:
                     for chunk_id, content, meta in zip(snapshot["ids"], snapshot["documents"], snapshot["metadatas"])
                 ])
                 self._lexical_index = index
-        return fuse_rankings([items, index.search(query, candidate_k)], top_k)
+        lexical = index.search(query, candidate_k)
+        lexical_end = time.perf_counter()
+        hybrid = fuse_rankings([items, lexical], top_k)
+        return dict(vector=items[:top_k], bm25=lexical[:top_k], hybrid=hybrid, timings_ms={
+            "vector": (vector_end - start) * 1000,
+            "bm25": (lexical_end - vector_end) * 1000,
+            "hybrid": (time.perf_counter() - lexical_end) * 1000,
+        })
 
     def _search_item(self, chunk_id, content, meta):
         meta = meta or {}

@@ -31,6 +31,18 @@ class EvaluationJobs:
     def get(self, job_id):
         return copy.deepcopy(self.jobs.get(job_id))
 
+    def update_result(self, job_id, update):
+        """在副本上一次性校验整批复核。同步提交，避免失败时只写入前几条。"""
+        job = self.jobs.get(job_id)
+        if job is None:
+            raise KeyError(job_id)
+        if job['status'] != 'completed':
+            raise RuntimeError("任务尚未完成或已中断")
+        result = copy.deepcopy(job['result'])
+        update(result)
+        job['result'] = result
+        return self.get(job_id)
+
     async def _execute(self, job, runner):
         try:
             async with self.lock:

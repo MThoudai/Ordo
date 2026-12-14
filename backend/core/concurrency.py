@@ -113,6 +113,10 @@ class ProfileUpdater:
                 self._scheduled.discard(user_id)
                 self._queue.task_done()
 
+    async def drain(self):
+        """等待已提交的记忆维护任务完成。"""
+        await self._queue.join()
+
     async def close(self):
         self._closed = True
         for task in self._tasks:

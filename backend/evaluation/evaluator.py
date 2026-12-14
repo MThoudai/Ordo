@@ -1,7 +1,6 @@
 """显式样例的意图与对话评测、模型评分及同范围基线比较。"""
 import asyncio
 import hashlib
-import tempfile
 import json
 import logging
 import math
@@ -19,6 +18,8 @@ from core.llm_utils import extract_text_content, short_task_options
 
 from core.intent_recognizer import IntentCategory, IntentRecognizer
 from evaluation.few_shot import JUDGE_FEW_SHOT_EXAMPLES, JUDGE_FEW_SHOT_VERSION
+from evaluation.baselines import SpecialBaselines, atomic_write, canonical_dialogs, suite_path
+from evaluation.trace import build_trace
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +31,7 @@ class IntentTestCase:
     message:          str
     expected_intent:  str
     context:          Optional[Dict[str, Any]] = None
+    case_id:          Optional[str] = None
 
 
 @dataclass
@@ -76,6 +78,7 @@ class EvalReport:
     results:          List[EvalResult]
     suite_id: str = ""
     regression_note: str = ""
+    versions: Dict[str, Any] = field(default_factory=dict)
 
     @property
     def evaluation_errors(self) -> int:
@@ -90,6 +93,11 @@ class EvalReport:
         if not self.valid_total:
             return "failed" if self.total else "empty"
         return "partial" if self.evaluation_errors else "complete"
+
+    @property
+    def baseline_eligible(self) -> bool:
+        return (self.status == "complete" and not self.regressions
+                and all(r.metadata.get("agent_status", "success") == "success" for r in self.results))
 
 
 # ── LLM-as-Judge ─────────────────────────────────────────────────────────────
@@ -277,15 +285,13 @@ class IntentEvaluator:
         self._recognizer = recognizer
 
     async def evaluate(self, cases: List[IntentTestCase]) -> Dict[str, Any]:
-        predictions, ground_truth = [], []
         case_details: List[Dict[str, Any]] = []
 
         for case in cases:
             result = await self._recognizer.recognize(case.message, history=(case.context or {}).get("history"))
             predicted = result.intent.value
-            predictions.append(predicted)
-            ground_truth.append(case.expected_intent)
             case_details.append({
+                **({"case_id": case.case_id} if case.case_id else {}),
                 "message": case.message,
                 "expected": case.expected_intent,
                 "predicted": predicted,
@@ -293,7 +299,13 @@ class IntentEvaluator:
                 "reasoning": result.reasoning,
             })
 
-        # 纯 Python 计算指标
+        return self.score(case_details)
+
+    @staticmethod
+    def score(case_details: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """综合、专项和历史复算使用相同的类别范围与舍入规则。"""
+        predictions = [row["predicted"] for row in case_details]
+        ground_truth = [row["expected"] for row in case_details]
         correct = sum(p == g for p, g in zip(predictions, ground_truth))
         accuracy = correct / len(predictions) if predictions else 0.0
 
@@ -315,7 +327,7 @@ class IntentEvaluator:
             "accuracy":   round(accuracy, 4),
             "macro_f1":   round(macro_f1, 4),
             "per_class":  per_class,
-            "total":      len(cases),
+            "total":      len(case_details),
             "correct":    correct,
             "cases":      case_details,
         }
@@ -354,20 +366,25 @@ class EndToEndEvaluator:
         self._orchestrator     = orchestrator
         self._judge            = LLMJudge(client, os.getenv("EVAL_JUDGE_MODEL") or model)
         self._intent_evaluator = IntentEvaluator(recognizer)
+        self.recognizer = recognizer
+        self.model = model
         self._run_lock = asyncio.Lock()
         self._history:         List[EvalReport] = []
         self._baseline_path = pathlib.Path(baseline_path) if baseline_path else None
         self._baseline: Optional[EvalReport] = self._load_baseline()
+        self.special_baselines = SpecialBaselines(self._baseline_path)
 
-    async def run(self, intent_cases=None, dialog_cases=None, progress=None) -> EvalReport:
+    async def run(self, intent_cases=None, dialog_cases=None, progress=None, *, dataset_version=None, versions=None) -> EvalReport:
         async with self._run_lock:
-            return await self._run(intent_cases, dialog_cases, progress)
+            return await self._run(intent_cases, dialog_cases, progress, dataset_version, versions)
 
-    def _suite_id(self, intent_cases, dialog_cases) -> str:
+    def _suite_id(self, intent_cases, dialog_cases, dataset_version=None) -> str:
         serialize = lambda value: json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)
         payload = {
-            "intent_cases": sorted(serialize(asdict(case)) for case in (intent_cases or [])),
-            "dialog_cases": sorted(serialize(case) for case in (dialog_cases or [])),
+            "intent_cases": sorted(serialize({k: v for k, v in asdict(case).items()
+                                               if k != "case_id" or v is not None})
+                                   for case in (intent_cases or [])),
+            "dialog_cases": canonical_dialogs(dialog_cases or []),
             "judge_model": getattr(self._judge, "_model", ""),
             "judge_provider": str(getattr(self._judge._client, "base_url", "")),
             "judge_budget": getattr(self._judge, "_max_tokens", 0),
@@ -376,17 +393,28 @@ class EndToEndEvaluator:
             "judge_few_shot_examples": JUDGE_FEW_SHOT_EXAMPLES,
             "pass_threshold": self.PASS_THRESHOLD,
         }
+        if dataset_version:
+            payload["dataset_version"] = dataset_version
         return hashlib.sha256(serialize(payload).encode()).hexdigest()
 
     def _comparison_baseline(self, suite_id):
         candidates = list(reversed(self._history)) + ([self._baseline] if self._baseline else [])
-        return next((r for r in candidates if r.status == "complete" and not r.regressions and r.suite_id == suite_id and suite_id), None)
+        for report in candidates:
+            if report.baseline_eligible and report.suite_id == suite_id and suite_id:
+                return report
+        if self._baseline_path and suite_id:
+            stored = self._load_baseline(suite_path(self._baseline_path, suite_id))
+            if stored and stored.suite_id == suite_id:
+                return stored
+        return None
 
     async def _run(
         self,
         intent_cases: Optional[List[IntentTestCase]] = None,
         dialog_cases: Optional[List[Dict[str, Any]]] = None,
         progress=None,
+        dataset_version=None,
+        versions=None,
     ) -> EvalReport:
         """
         运行完整评测。
@@ -400,7 +428,7 @@ class EndToEndEvaluator:
         completed_steps = 0
         if progress:
             progress(0, total_steps)
-        suite_id = self._suite_id(intent_cases, dialog_cases)
+        suite_id = self._suite_id(intent_cases, dialog_cases, dataset_version)
         results: List[EvalResult] = []
         all_scores: Dict[str, List[float]] = {
             "relevance": [], "accuracy": [], "completeness": [], "helpfulness": []
@@ -458,6 +486,8 @@ class EndToEndEvaluator:
                            else "" if self._comparison_baseline(suite_id) else "没有相同用例与评分配置的有效基线，跳过回归比较")
         if regressions:
             regression_note = "检测到回归，保留此前有效基线"
+        elif any(r.metadata.get("agent_status", "success") != "success" for r in results):
+            regression_note = "存在执行失败的用例，保留此前有效基线"
 
         # 5. 优化建议
         recommendations = self._recommendations(avg_scores, intent_metrics)
@@ -484,6 +514,7 @@ class EndToEndEvaluator:
             results=results,
             suite_id=suite_id,
             regression_note=regression_note,
+            versions=versions or {},
         )
         self._history.append(report)
         self._save_baseline(report)
@@ -512,6 +543,7 @@ class EndToEndEvaluator:
                 context=context,
                 history=history[-6:] if history else None,
                 conversation_state=state,
+                evaluation_roles=[],
             )
             orch_result = await self._orchestrator.run(orch_req)
             state = orch_req.conversation_state or {}
@@ -555,6 +587,8 @@ class EndToEndEvaluator:
                 detail=(f"Q: {question[:30]}... → 评分失败: {scores.error}" if scores.judge_failed
                         else f"Q: {question[:30]}... → 综合评分 {scores.overall:.3f}"),
                 metadata={
+                    **({"case_id": case["case_id"]} if case.get("case_id") else {}),
+                    "trace": build_trace(orch_req, orch_result, case if turn_idx == len(questions) - 1 else {}),
                     "question": question,
                     "response": actual_answer,
                     "agent_type": orch_result.agent_type.value,
@@ -603,7 +637,7 @@ class EndToEndEvaluator:
         for metric, value in current.items():
             if metric in prev and prev[metric] > 0:
                 delta = (value - prev[metric]) / prev[metric]
-                if delta < -0.05:
+                if delta < -0.05 and not math.isclose(delta, -0.05, rel_tol=0, abs_tol=1e-12):
                     regressions.append(
                         f"{metric}: {prev[metric]:.3f} → {value:.3f} (退化 {abs(delta):.1%})"
                     )
@@ -631,30 +665,30 @@ class EndToEndEvaluator:
     def history(self) -> List[EvalReport]:
         return self._history
 
-    def _load_baseline(self) -> Optional[EvalReport]:
-        if not self._baseline_path or not self._baseline_path.exists():
+    def _load_baseline(self, path=None) -> Optional[EvalReport]:
+        path = path or self._baseline_path
+        if not path or not path.exists():
             return None
         try:
-            data = json.loads(self._baseline_path.read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8"))
             report = self._report_from_dict(data)
-            return report if report.status == "complete" and not report.regressions else None
+            return report if report.baseline_eligible else None
         except Exception as ex:
             logger.warning(f"读取评测基线失败: {ex}")
             return None
 
     def _save_baseline(self, report: EvalReport) -> None:
-        if not self._baseline_path or report.status != "complete" or report.regressions:
+        if not self._baseline_path or not report.baseline_eligible:
             return
         try:
-            self._baseline_path.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self._baseline_path.parent,
-                                             prefix=".baseline-", delete=False) as target:
-                temp_path = pathlib.Path(target.name)
-                target.write(json.dumps(asdict(report), ensure_ascii=False, indent=2))
-            try:
-                os.replace(temp_path, self._baseline_path)
-            finally:
-                temp_path.unlink(missing_ok=True)
+            # 兼容原来的单文件读取者，并为不同的题集保留独立副本。
+            if self._baseline and self._baseline.suite_id and self._baseline.suite_id != report.suite_id:
+                previous = suite_path(self._baseline_path, self._baseline.suite_id)
+                if not previous.exists():
+                    atomic_write(previous, asdict(self._baseline))
+            data = asdict(report)
+            atomic_write(suite_path(self._baseline_path, report.suite_id), data)
+            atomic_write(self._baseline_path, data)
             self._baseline = report
         except Exception as ex:
             logger.warning(f"保存评测基线失败: {ex}")
@@ -662,6 +696,7 @@ class EndToEndEvaluator:
     @staticmethod
     def _report_from_dict(data: Dict[str, Any]) -> EvalReport:
         return EvalReport(
+            versions=data.get("versions", {}),
             suite_id=data.get("suite_id", ""),
             regression_note=data.get("regression_note", ""),
             timestamp=data.get("timestamp", ""),
